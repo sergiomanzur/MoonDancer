@@ -280,10 +280,11 @@ hash files.
   gameplay frames. Player/enemy positions differ in those comparisons
   because the demo input sequence is not bit-identical, not because of a
   rendering difference.
-- The VDP sprite attribute table is all zero in the tested gameplay frame,
-  so the VDP sprite path is not exercised by Moonwalker. The window plane is
-  present, but the sampled frames are pixel-identical to MAME with the
-  current plane renderer; the sprite/window paths remain unexercised.
+- Unrescued kids, their swirling purple energy cages, and their `"HELP!"`
+  speech bubbles are 315-5313 VDP sprites written via `0x01B614` and uploaded
+  to VRAM `0xF800` during vblank (`0x0024C4`). The VDP sprite renderer, 6-layer
+  priority compositor, and 3-bit Genesis DAC LUT (`0000 BBB0 GGG0 RRR0`) are
+  implemented and palette-verified against MAME.
 
 ## Static recompilation
 

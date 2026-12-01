@@ -205,18 +205,30 @@ static void misc_io_write16(s18_t *m, uint32_t off, uint16_t data)
 
 void s18_vdp_cram_write(s18_t *m, unsigned index, uint16_t data)
 {
+    /* 315-5313 / Mega Drive 3-bit non-linear DAC levels (normal, shadow,
+     * highlight), matching MAME's sega315_5313_mode4 palette LUT. */
+    static const uint8_t dac_norm[8] = {   0,  52,  87, 116, 144, 172, 206, 255 };
+    static const uint8_t dac_shad[8] = {   0,  29,  52,  70,  87, 101, 116, 130 };
+    static const uint8_t dac_hili[8] = { 130, 144, 158, 172, 187, 206, 228, 255 };
+
     index &= 0x3F;
     m->vdp_cram[index] = data;
-    uint8_t r = (uint8_t)((data >> 9) & 7);
+    /* 315-5313 CRAM word layout: 0000 BBB0 GGG0 RRR0 */
+    uint8_t r = (uint8_t)((data >> 1) & 7);
     uint8_t g = (uint8_t)((data >> 5) & 7);
-    uint8_t b = (uint8_t)((data >> 1) & 7);
-    uint32_t rr = (uint32_t)(r * 255 / 7);
-    uint32_t gg = (uint32_t)(g * 255 / 7);
-    uint32_t bb = (uint32_t)(b * 255 / 7);
-    m->palette_rgb[0x1000 + index] = 0xFF000000u | (rr << 16) | (gg << 8) | bb;
-    m->palette_rgb[0x1040 + index] = 0xFF000000u | ((rr * 2 / 3) << 16) | ((gg * 2 / 3) << 8) | (bb * 2 / 3);
-    m->palette_rgb[0x1080 + index] = 0xFF000000u | (rr < 128 ? rr + 128 : 255) << 16 |
-                                     (gg < 128 ? gg + 128 : 255) << 8 | (bb < 128 ? bb + 128 : 255);
+    uint8_t b = (uint8_t)((data >> 9) & 7);
+    m->palette_rgb[0x1000 + index] = 0xFF000000u |
+                                     ((uint32_t)dac_norm[r] << 16) |
+                                     ((uint32_t)dac_norm[g] << 8) |
+                                     (uint32_t)dac_norm[b];
+    m->palette_rgb[0x1040 + index] = 0xFF000000u |
+                                     ((uint32_t)dac_shad[r] << 16) |
+                                     ((uint32_t)dac_shad[g] << 8) |
+                                     (uint32_t)dac_shad[b];
+    m->palette_rgb[0x1080 + index] = 0xFF000000u |
+                                     ((uint32_t)dac_hili[r] << 16) |
+                                     ((uint32_t)dac_hili[g] << 8) |
+                                     (uint32_t)dac_hili[b];
 }
 
 static void vdp_address_inc(s18_t *m)
@@ -227,11 +239,13 @@ static void vdp_address_inc(s18_t *m)
 static void vdp_vram_write(s18_t *m, uint16_t data)
 {
     unsigned address = m->vdp_addr & 0xFFFF;
+    unsigned even = address & 0xFFFE;
     if (address & 1) {
-        m->vdp_vram[address & 0xFFFE] = (uint8_t)(data & 0xFF);
+        m->vdp_vram[even]     = (uint8_t)(data & 0xFF);
+        m->vdp_vram[even + 1] = (uint8_t)(data >> 8);
     } else {
-        m->vdp_vram[address & 0xFFFE] = (uint8_t)(data >> 8);
-        m->vdp_vram[(address & 0xFFFE) + 1] = (uint8_t)(data & 0xFF);
+        m->vdp_vram[even]     = (uint8_t)(data >> 8);
+        m->vdp_vram[even + 1] = (uint8_t)(data & 0xFF);
     }
     vdp_address_inc(m);
 }
@@ -276,11 +290,8 @@ static void vdp_vram_copy(s18_t *m, uint32_t source, unsigned length)
 {
     if (length == 0) length = 0x10000;
     for (unsigned i = 0; i < length; i++) {
-        uint8_t byte;
-        if (source & 1) byte = m->vdp_vram[(source & 0xFFFF) & 0xFFFE] & 0xFF;
-        else byte = (m->vdp_vram[(source & 0xFFFF) & 0xFFFE] >> 8) & 0xFF;
-        if (m->vdp_addr & 1) m->vdp_vram[(m->vdp_addr & 0xFFFE) + 1] = byte;
-        else m->vdp_vram[m->vdp_addr & 0xFFFE] = byte;
+        uint8_t byte = m->vdp_vram[source & 0xFFFF];
+        m->vdp_vram[m->vdp_addr & 0xFFFF] = byte;
         source++;
         vdp_address_inc(m);
     }
@@ -290,11 +301,11 @@ static void vdp_handle_dma(s18_t *m)
 {
     unsigned type = (m->vdp_regs[0x17] >> 6) & 3;
     unsigned code = m->vdp_code & 0x0F;
-    unsigned length = ((unsigned)m->vdp_regs[0x13] | ((unsigned)m->vdp_regs[0x14] << 8)) * 2;
-    if (length == 0) length = 0x20000;
+    unsigned raw_len = (unsigned)m->vdp_regs[0x13] | ((unsigned)m->vdp_regs[0x14] << 8);
     if (!(m->vdp_regs[0x01] & 0x10)) return; /* DMA enable */
 
     if (type == 0 || type == 1) {
+        unsigned length = raw_len ? raw_len * 2u : 0x20000u;
         uint32_t source = ((uint32_t)m->vdp_regs[0x15] |
                            ((uint32_t)m->vdp_regs[0x16] << 8) |
                            (((uint32_t)m->vdp_regs[0x17] & 0x7F) << 16)) << 1;
@@ -304,11 +315,11 @@ static void vdp_handle_dma(s18_t *m)
     } else if (type == 2) {
         if (code == 0x01 || code == 0x03 || code == 0x05) {
             m->vdp_vram_fill_pending = 1;
-            m->vdp_vram_fill_length = (uint16_t)((m->vdp_regs[0x13] | (m->vdp_regs[0x14] << 8)));
+            m->vdp_vram_fill_length = (uint16_t)raw_len;
         }
     } else {
         uint32_t source = (uint32_t)m->vdp_regs[0x15] | ((uint32_t)m->vdp_regs[0x16] << 8);
-        vdp_vram_copy(m, source, length);
+        vdp_vram_copy(m, source, raw_len);
     }
 }
 
@@ -328,6 +339,8 @@ static void vdp_ctrl_port_w(s18_t *m, uint16_t data)
         unsigned value = data & 0xFF;
         if (reg <= 0x1F)
             m->vdp_regs[reg] = (uint8_t)value;
+        m->vdp_code = 0;
+        m->vdp_addr = 0;
     } else {
         m->vdp_command_part1 = data;
         m->vdp_command_pending = 1;
@@ -341,14 +354,12 @@ static void vdp_data_port_w(s18_t *m, uint16_t data)
     if (m->vdp_vram_fill_pending) {
         unsigned fill_len = m->vdp_vram_fill_length;
         unsigned address = m->vdp_addr & 0xFFFF;
-        /* the first byte written is the fill value, then repeat */
-        if (address & 1) m->vdp_vram[(address & 0xFFFE) + 1] = (uint8_t)(data & 0xFF);
-        else m->vdp_vram[address & 0xFFFE] = (uint8_t)(data >> 8);
-        vdp_address_inc(m);
+        /* Match 315-5313 VRAM fill: initial byte is low byte of data at addr,
+         * then (fill_len + 1) writes of high byte of data at (addr ^ 1). */
+        m->vdp_vram[address] = (uint8_t)(data & 0xFF);
         for (unsigned i = 0; i <= fill_len; i++) {
             address = m->vdp_addr & 0xFFFF;
-            if (address & 1) m->vdp_vram[(address & 0xFFFE) + 1] = (uint8_t)(data >> 8);
-            else m->vdp_vram[(address & 0xFFFE) + 1] = (uint8_t)(data & 0xFF);
+            m->vdp_vram[address ^ 1u] = (uint8_t)(data >> 8);
             vdp_address_inc(m);
         }
         m->vdp_vram_fill_pending = 0;
@@ -420,9 +431,12 @@ uint16_t s18_vdp_read(s18_t *m, uint32_t offset, uint16_t mask)
 
 void s18_vdp_write(s18_t *m, uint32_t offset, uint16_t data, uint16_t mask)
 {
-    (void)mask;
     switch (offset & 0x0F) {
     case 0x0: case 0x2:
+        if (mask == 0x00FF)
+            data = (uint16_t)((data & 0x00FFu) | ((data & 0x00FFu) << 8));
+        else if (mask == 0xFF00)
+            data = (uint16_t)((data & 0xFF00u) | ((data & 0xFF00u) >> 8));
         vdp_data_port_w(m, data);
         break;
     case 0x4: case 0x6:
@@ -702,6 +716,7 @@ void s18_init(s18_t *m, const uint8_t *rom, const uint8_t *key)
     m->view_w = S18_SCREEN_W;
     m->view_left = 0;
     m->cull_margin = 0;
+    m->wide_margin_sprite = 0;
     palette_init_tables();
     for (int i = 0; i < 2048; i++)
         m->palette_rgb[i] = 0xFF000000u;
@@ -733,36 +748,68 @@ void s18_set_view(s18_t *m, int enhanced)
         m->view_left = 0;
         m->cull_margin = 0;
     }
+    m->wide_margin_sprite = 0;
 }
 
-int s18_wide_branch_override(const s18_t *m, uint32_t pc, int32_t d0, int32_t d1,
+int s18_wide_branch_override(s18_t *m, uint32_t pc, int32_t d0, int32_t d1,
                              int32_t d2, int32_t d4)
 {
     if (!m || m->cull_margin <= 0)
         return -1;
     int32_t x = (int16_t)(uint16_t)d0;
     int32_t y = (int16_t)(uint16_t)d1;
-    uint16_t sx = (uint16_t)d2;
-    uint16_t ex = (uint16_t)d4;
+    int32_t sd2 = (int16_t)(uint16_t)d2;
+    int32_t sd4 = (int16_t)(uint16_t)d4;
     int32_t lo = -m->cull_margin;
     int32_t hi = S18_SCREEN_W + m->cull_margin;
-    uint16_t sprite_hi = (uint16_t)(512 + m->cull_margin);
-    uint16_t sprite_lo = (uint16_t)(185 - m->cull_margin);
+    int32_t sprite_hi = 512 + m->cull_margin;
+    int32_t sprite_lo = 185 - m->cull_margin;
+    /* Only widen the pure sprite-submission builders (System 16B at 0026DA /
+     * 0035A0 and VDP at 01B614).  Never patch enemy AI visibility checks
+     * (01A594), and track whether a sprite only survived because of the
+     * widescreen margin so its object on-screen bit (bit 3 of (A6)) stays
+     * identical to original 4:3 hardware. */
     switch (pc & 0x00FFFFFFu) {
     case 0x00272Au: /* bcc: live sprite left edge >= 512 */
     case 0x0035C4u: /* bcc: same check on the scaled sprite path */
-        return sx >= sprite_hi ? 1 : 0;
+    {
+        int orig_cull = (uint16_t)d2 >= 0x0200u;
+        int wide_cull = (sd2 >= sprite_hi) || (sd2 < sprite_lo - 256);
+        m->wide_margin_sprite = (uint8_t)(orig_cull && !wide_cull);
+        return wide_cull ? 1 : 0;
+    }
     case 0x002734u: /* bcs: live sprite right edge left of the left margin */
     case 0x0035CEu: /* bcs: same check on the scaled sprite path */
-        return ex < sprite_lo ? 1 : 0;
-    case 0x01A5A0u: /* bmi: object left edge */
-        return x < lo ? 1 : 0;
-    case 0x01A5ACu: /* bhi: object right edge (signed compare) */
-        return x > hi ? 1 : 0;
-    case 0x01B638u: /* bge: sprite left edge */
-        return x >= hi ? 1 : 0;
-    case 0x01B640u: /* bmi: sprite right edge */
-        return y < lo ? 1 : 0;
+    {
+        int orig_cull = (uint16_t)d4 < 0x00B9u;
+        int wide_cull = sd4 < sprite_lo;
+        if (wide_cull) {
+            m->wide_margin_sprite = 0;
+            return 1;
+        }
+        if (orig_cull)
+            m->wide_margin_sprite = 1;
+        return 0;
+    }
+    case 0x01B638u: /* bge: VDP sprite left edge */
+    {
+        int orig_cull = x >= S18_SCREEN_W;
+        int wide_cull = x >= hi;
+        m->wide_margin_sprite = (uint8_t)(orig_cull && !wide_cull);
+        return wide_cull ? 1 : 0;
+    }
+    case 0x01B640u: /* bmi: VDP sprite right edge */
+    {
+        int orig_cull = y < 0;
+        int wide_cull = y < lo;
+        if (wide_cull) {
+            m->wide_margin_sprite = 0;
+            return 1;
+        }
+        if (orig_cull)
+            m->wide_margin_sprite = 1;
+        return 0;
+    }
     default:
         return -1;
     }
@@ -795,6 +842,7 @@ void s18_reset(s18_t *m)
         s18_mcu_reset(m->mcu);
     m->vdp_addr = 0;
     m->vdp_code = 0;
+    m->wide_margin_sprite = 0;
     fd1094_reset(&m->fd);
 }
 

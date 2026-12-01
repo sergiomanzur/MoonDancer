@@ -99,6 +99,7 @@ struct s18 {
     int view_w;
     int view_left;
     int cull_margin;
+    uint8_t wide_margin_sprite; /* current sprite survived only via widescreen margin */
 
     /* debug */
     uint32_t trace_pc;
@@ -121,8 +122,9 @@ void s18_set_view(s18_t *m, int enhanced);
 /* Culling override used by both the translated and Musashi CPU paths.
  * Returns 1 when the branch at pc should be taken (object rejected),
  * 0 when it should fall through, or -1 when this is not a patched site
- * or original framing is active. */
-int s18_wide_branch_override(const s18_t *m, uint32_t pc, int32_t d0, int32_t d1,
+ * or original framing is active.  Also tracks m->wide_margin_sprite so
+ * margin-only sprites keep their original 4:3 off-screen flag (bit 3). */
+int s18_wide_branch_override(s18_t *m, uint32_t pc, int32_t d0, int32_t d1,
                              int32_t d2, int32_t d4);
 
 /* bus, used by the Musashi glue and by the recompiled code */

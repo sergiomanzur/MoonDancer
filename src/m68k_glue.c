@@ -112,42 +112,48 @@ void m68k_write_memory_32_pd(unsigned int address, unsigned int value)
 
 /* ---- instruction stream (decrypted by the FD1094) ---- */
 
-/* Musashi executes the original culling branch.  The live sprite builder
- * uses BCC.W after `cmpi.w #$200,D2`.  When the expanded viewport allows
- * the sprite, return a never-taken BVS of the same size instead: V is
- * clear for all normal positive X values, so the branch is never taken,
- * with the same instruction length and cycle cost.  When the sprite is
- * still outside the expanded range, keep the original BCC so the cull
- * happens exactly as before.
+/* Musashi executes the original culling branches for the three sprite-
+ * submission builders (0026DA, 0035A0, 01B614).  When the expanded viewport
+ * allows a margin-only sprite, replace the 4-byte Bcc.W with BVS.W (0x6900,
+ * never taken since V=0 for expanded-viewport coordinates), and turn the
+ * matching `bset #$3,(A6)` (0x08D6) into `bclr #$3,(A6)` (0x0896) so game
+ * logic still sees the original 4:3 on-screen bit.  When the sprite is still
+ * outside the expanded range, replace the branch with BRA.W (0x6000) so the
+ * cull always fires even for negative left-margin coordinates.
  *
- * The same substitution covers the four object-visibility branches in the
- * task/spawn helpers (BMI.S/BHI.S at 01A5A0/01A5AC, BGE.W/BMI.W at
- * 01B638/01B640).  They must be widened on the interpreter path too:
- * otherwise a frame that falls back to Musashi culls margin entities with
- * the original 4:3 rules and the spawner recycles them every frame. */
+ * Enemy AI visibility checks (01A594) are intentionally NOT patched so
+ * enemies always walk onto the 320-wide playable arena. */
 static unsigned int wide_musashi_opcode(unsigned int address, unsigned int op)
 {
     if (!g_m || g_m->cull_margin <= 0)
         return op;
-    if (address != 0x00272Au && address != 0x0035C4u &&
-        address != 0x002734u && address != 0x0035CEu &&
-        address != 0x01A5A0u && address != 0x01A5ACu &&
-        address != 0x01B638u && address != 0x01B640u)
+    uint32_t pc = address & 0x00FFFFFFu;
+    if ((pc == 0x002788u || pc == 0x003626u || pc == 0x01B6E0u) && op == 0x08D6u) {
+        if (g_m->wide_margin_sprite) {
+            g_m->wide_margin_sprite = 0;
+            return 0x0896u; /* bclr #$3, (A6) */
+        }
         return op;
-    int over = s18_wide_branch_override(g_m, address,
+    }
+    if ((pc == 0x00367Cu || pc == 0x01B6E6u) && op == 0x0896u) {
+        g_m->wide_margin_sprite = 0;
+        return op;
+    }
+    if (!((pc == 0x00272Au && op == 0x6400u) ||
+          (pc == 0x0035C4u && op == 0x6400u) ||
+          (pc == 0x002734u && op == 0x6500u) ||
+          (pc == 0x0035CEu && op == 0x6500u) ||
+          (pc == 0x01B638u && op == 0x6C00u) ||
+          (pc == 0x01B640u && op == 0x6B00u)))
+        return op;
+    int over = s18_wide_branch_override(g_m, pc,
                                         (int32_t)m68k_get_reg(NULL, M68K_REG_D0),
                                         (int32_t)m68k_get_reg(NULL, M68K_REG_D1),
                                         (int32_t)m68k_get_reg(NULL, M68K_REG_D2),
                                         (int32_t)m68k_get_reg(NULL, M68K_REG_D4));
     if (over < 0)
         return op;
-    /* Never-taken BVS of the same size as the branch being replaced: 0x6900 is
-     * BVS.W (a 00 low displacement byte selects the word form), 0x6902 is
-     * BVS.B.  The lengths must match — 0x6900 on a byte branch makes Musashi
-     * eat the following word as a displacement (it derailed at 01A5A0/01A5AC
-     * into the next immediate), while 0x6902 on a word branch would leave the
-     * original displacement word to be executed as an opcode. */
-    return over ? op : ((op & 0xFF) ? 0x6902u : 0x6900u);
+    return over ? 0x6000u : 0x6900u;
 }
 
 unsigned int m68k_read_immediate_16(unsigned int address)
@@ -599,6 +605,7 @@ void mw_m68k_run(int cycles, s18_t *m)
             if (m->audio)
                 s18_audio_run(m->audio, (slice * 8) / 10);
             g_rec.cycles += slice;
+            g_cpu_time += slice;
             remaining -= slice;
             if (m->irq4_pending && (g_rec.sr & 0x0700) < 0x0400) {
                 m->irq4_pending = 0;

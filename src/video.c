@@ -272,23 +272,48 @@ static void draw_text_line(s18_t *m, int category, int opaque, uint8_t mark, int
 }
 
 /* ------------------------------------------------------------------ */
-/* VDP                                                                 */
+/* VDP (Sega 315-5313)                                                 */
 /* ------------------------------------------------------------------ */
 
 static uint16_t vdp_line[S18_MAX_SCREEN_W];
-static uint8_t vdp_pri[S18_MAX_SCREEN_W];
+static uint16_t vdp_low[S18_MAX_SCREEN_W];
+static uint16_t vdp_high[S18_MAX_SCREEN_W];
+static uint8_t  vdp_spr[S18_MAX_SCREEN_W];
+
+static void vdp_plane_size(const s18_t *m, unsigned *hsize_out, unsigned *vsize_out)
+{
+    unsigned hsize = 64, vsize = 64;
+    switch (m->vdp_regs[0x10] & 0x33) {
+    case 0x00: hsize = 32;  vsize = 32;  break;
+    case 0x01: hsize = 64;  vsize = 32;  break;
+    case 0x02: hsize = 64;  vsize = 1;   break;
+    case 0x03: hsize = 128; vsize = 32;  break;
+    case 0x10: hsize = 32;  vsize = 64;  break;
+    case 0x11: hsize = 64;  vsize = 64;  break;
+    case 0x12: hsize = 64;  vsize = 1;   break;
+    case 0x13: hsize = 128; vsize = 32;  break;
+    case 0x20: hsize = 32;  vsize = 64;  break;
+    case 0x21: hsize = 64;  vsize = 64;  break;
+    case 0x22: hsize = 64;  vsize = 1;   break;
+    case 0x23: hsize = 128; vsize = 64;  break;
+    case 0x30: hsize = 32;  vsize = 128; break;
+    case 0x31: hsize = 64;  vsize = 64;  break;
+    case 0x32: hsize = 64;  vsize = 1;   break;
+    case 0x33: hsize = 128; vsize = 128; break;
+    }
+    *hsize_out = hsize;
+    *vsize_out = vsize;
+}
 
 static void vdp_draw_plane_line(s18_t *m, int plane, int y)
 {
-    unsigned hsize_bits = m->vdp_regs[0x10] & 0x03;
-    unsigned vsize_bits = (m->vdp_regs[0x10] >> 4) & 0x03;
-    unsigned hsize = (hsize_bits == 0) ? 32 : (hsize_bits == 1) ? 64 : (hsize_bits == 3) ? 128 : 64;
-    unsigned vsize = (vsize_bits == 0) ? 32 : (vsize_bits == 1) ? 64 : (vsize_bits == 3) ? 128 : 64;
-    unsigned base = (plane == 0) ? (((m->vdp_regs[0x02] & 0x38) >> 3) << 13)
-                                 : ((m->vdp_regs[0x04] & 0x07) << 13);
+    unsigned hsize, vsize;
+    vdp_plane_size(m, &hsize, &vsize);
+
+    unsigned base = (plane == 0) ? (((unsigned)(m->vdp_regs[0x02] & 0x38) >> 3) << 13)
+                                 : ((unsigned)(m->vdp_regs[0x04] & 0x07) << 13);
     unsigned hscroll_base = (unsigned)(m->vdp_regs[0x0D] & 0x3F) << 10;
     unsigned hscroll = 0;
-    unsigned vscroll = m->vdp_vsram[plane == 0 ? 0 : 1] & 0x1FF;
 
     switch (m->vdp_regs[0x0B] & 0x03) {
     case 0: hscroll = vram16(m, hscroll_base + (plane == 0 ? 0u : 2u)); break;
@@ -298,44 +323,182 @@ static void vdp_draw_plane_line(s18_t *m, int plane, int y)
     }
     hscroll &= 0x3FF;
 
-    unsigned py = (unsigned)(y + (int)vscroll);
-    unsigned vcol = (py >> 3) & (vsize - 1);
-    unsigned ty = py & 7;
+    int vscroll_2cell = (m->vdp_regs[0x0B] & 0x04) != 0;
+    unsigned vscroll_full = m->vdp_vsram[plane == 0 ? 0 : 1] & 0x3FF;
+
+    /* Window plane geometry (only applies to Plane A inside [0, hres)). */
+    int h40 = (m->vdp_regs[0x0C] & 0x01) != 0;
+    int screen_w = h40 ? 320 : 256;
+    unsigned base_w = h40 ? ((unsigned)(m->vdp_regs[0x03] & 0x3C) << 10)
+                          : ((unsigned)(m->vdp_regs[0x03] & 0x3E) << 10);
+    unsigned win_hsize = h40 ? 64u : 32u;
+    int win_first_x = 0, win_last_x = 0;
+    if (plane == 0) {
+        int win_hpos = (m->vdp_regs[0x11] & 0x1F) * 16;
+        int win_vpos = (m->vdp_regs[0x12] & 0x1F) * 8;
+        int win_right = (m->vdp_regs[0x11] & 0x80) != 0;
+        int win_down  = (m->vdp_regs[0x12] & 0x80) != 0;
+        int in_vwin = win_down ? (y >= win_vpos) : (y < win_vpos);
+        if (in_vwin) {
+            win_first_x = 0;
+            win_last_x = screen_w;
+        } else if (win_right) {
+            win_first_x = win_hpos < screen_w ? win_hpos : screen_w;
+            win_last_x = screen_w;
+        } else {
+            win_first_x = 0;
+            win_last_x = win_hpos < screen_w ? win_hpos : screen_w;
+        }
+    }
 
     for (int x = 0; x < m->view_w; x++) {
         int ox = x - m->view_left;
-        /* Sample the plane continuously across the expanded view: the
-         * plane is up to 128 tiles (1024 px) wide, so the widescreen
-         * margins scroll into real plane data instead of repeating the
-         * edge column of the visible 320-pixel window. */
-        unsigned px = (unsigned)(ox + (int)hscroll);
-        unsigned hcol = (px >> 3) & (hsize - 1);
-        unsigned tx = px & 7;
-        unsigned entry = vram16(m, base + (vcol * hsize + hcol) * 2);
+        unsigned entry, tx, ty;
+
+        if (plane == 0 && ox >= win_first_x && ox < win_last_x) {
+            unsigned vcol = ((unsigned)y >> 3) & 31u;
+            unsigned hcol = ((unsigned)ox >> 3) & (win_hsize - 1u);
+            tx = (unsigned)ox & 7u;
+            ty = (unsigned)y & 7u;
+            entry = vram16(m, base_w + (vcol * win_hsize + hcol) * 2u);
+        } else {
+            unsigned vscroll = vscroll_full;
+            if (vscroll_2cell) {
+                int col = ox >> 4;
+                if (col < 0) col = 0;
+                vscroll = m->vdp_vsram[((unsigned)(col * 2 + (plane == 0 ? 0 : 1))) & 0x3Fu] & 0x3FF;
+            }
+            unsigned py = (unsigned)(y + (int)vscroll);
+            unsigned vcol = (py >> 3) & (vsize - 1u);
+            ty = py & 7u;
+            /* On 315-5313, positive hscroll shifts the plane right, so screen
+             * column ox samples plane pixel (ox - hscroll). */
+            unsigned px = (unsigned)(ox - (int)hscroll);
+            unsigned hcol = (px >> 3) & (hsize - 1u);
+            tx = px & 7u;
+            entry = vram16(m, base + (vcol * hsize + hcol) * 2u);
+        }
+
         unsigned code = entry & 0x7FF;
         unsigned pal = (entry >> 13) & 3;
-        if (entry & 0x0800) tx = 7 - tx;
-        if (entry & 0x1000) ty = 7 - ty;
-        int pen = vdp_tile_pen(m, code, (int)tx, (int)ty);
+        unsigned cell_tx = (entry & 0x0800) ? (7u - tx) : tx;
+        unsigned cell_ty = (entry & 0x1000) ? (7u - ty) : ty;
+        int pen = vdp_tile_pen(m, code, (int)cell_tx, (int)cell_ty);
         if (pen == 0)
             continue;
-        unsigned index = pal * 16u + (unsigned)pen;
-        vdp_line[x] = (uint16_t)(index & 0x3F);
-        vdp_pri[x] = (entry & 0x8000) ? 2 : 1;
+        uint16_t pix = (uint16_t)((pal * 16u + (unsigned)pen) & 0x3Fu);
+        if (entry & 0x8000)
+            vdp_high[x] = pix;
+        else
+            vdp_low[x] = pix;
     }
+}
+
+static void vdp_draw_sprites_line(s18_t *m, int y)
+{
+    int h40 = (m->vdp_regs[0x0C] & 0x01) != 0;
+    unsigned sat_base = h40 ? ((unsigned)(m->vdp_regs[0x05] & 0x7E) << 9)
+                            : ((unsigned)(m->vdp_regs[0x05] & 0x7F) << 9);
+    int max_sprites = h40 ? 80 : 64;
+    int max_pixels = m->view_left > 0 ? m->view_w : (h40 ? 320 : 256);
+
+    memset(vdp_spr, 0, (size_t)m->view_w);
+
+    int spr = 0;
+    int link = 0;
+    int count = 0;
+    int spritemask = 0;
+
+    do {
+        unsigned off = sat_base + (unsigned)spr * 8u;
+        uint16_t w0 = vram16(m, off + 0u);
+        uint16_t w1 = vram16(m, off + 2u);
+        int ypos = (int)(w0 & 0x1FF) - 128;
+        int height = (int)(((w1 >> 8) & 3) + 1);
+        int width  = (int)(((w1 >> 10) & 3) + 1);
+        link       = (int)(w1 & 0x7F);
+
+        if (y >= ypos && y < ypos + height * 8) {
+            uint16_t w2 = vram16(m, off + 4u);
+            uint16_t w3 = vram16(m, off + 6u);
+            unsigned code = w2 & 0x7FF;
+            int xflip = (w2 >> 11) & 1;
+            int yflip = (w2 >> 12) & 1;
+            unsigned pal = (w2 >> 13) & 3;
+            uint8_t pri = (w2 & 0x8000) ? 0x80u : 0x40u;
+
+            if (m->view_left == 0) {
+                int raw_x = (int)(w3 & 0x1FF);
+                if (raw_x == 0) spritemask |= 1;
+                if (raw_x > 0 && raw_x < 0x40) spritemask |= 2;
+                if (spritemask == 3)
+                    break;
+            }
+
+            int yline = y - ypos;
+            int ytile = yline >> 3;
+            int py = yline & 7;
+            int ytile_code = yflip ? (height - 1 - ytile) : ytile;
+            int cell_py = yflip ? (7 - py) : py;
+
+            for (int xtile = 0; xtile < width; xtile++) {
+                int xtile_code = xflip ? (width - 1 - xtile) : xtile;
+                /* 315-5313 sprite tiles are laid out column-major. */
+                unsigned tile_num = (code + (unsigned)(xtile_code * height + ytile_code)) & 0x7FF;
+                for (int px = 0; px < 8; px++) {
+                    int dst_x;
+                    if (m->view_left == 0) {
+                        int xxx = ((int)(w3 & 0x1FF) + xtile * 8 + px) & 0x1FF;
+                        dst_x = xxx - 128;
+                    } else {
+                        /* Game writes signed 16-bit (screen_x + 128) into w3. */
+                        dst_x = (int)(int16_t)w3 - 128 + m->view_left + xtile * 8 + px;
+                    }
+                    if (dst_x >= 0 && dst_x < m->view_w && vdp_spr[dst_x] == 0) {
+                        int cell_px = xflip ? (7 - px) : px;
+                        int pen = vdp_tile_pen(m, tile_num, cell_px, cell_py);
+                        if (pen != 0)
+                            vdp_spr[dst_x] = (uint8_t)((pal << 4) | (unsigned)pen | pri);
+                    }
+                    if (--max_pixels == 0)
+                        return;
+                }
+            }
+        }
+
+        spr = link;
+        count++;
+    } while (link != 0 && spr < max_sprites && count < max_sprites);
 }
 
 static void vdp_render_line(s18_t *m, int y)
 {
     for (int x = 0; x < m->view_w; x++) {
         vdp_line[x] = 0xFFFF;
-        vdp_pri[x] = 0;
+        vdp_low[x]  = 0xFFFF;
+        vdp_high[x] = 0xFFFF;
     }
     if (!m->vdp_enable) return;
     if (!(m->vdp_regs[0x01] & 0x40)) return;
     if (m->vdp_regs[0x00] & 0x01) return;
+
     vdp_draw_plane_line(m, 1, y);
     vdp_draw_plane_line(m, 0, y);
+    vdp_draw_sprites_line(m, y);
+
+    /* Composite in 315-5313 priority order:
+     *   Plane B low -> Plane A/W low -> Sprites low
+     *   -> Plane B high -> Plane A/W high -> Sprites high. */
+    for (int x = 0; x < m->view_w; x++) {
+        uint16_t pix = vdp_low[x];
+        if (vdp_spr[x] & 0x40)
+            pix = (uint16_t)(vdp_spr[x] & 0x3F);
+        if (vdp_high[x] != 0xFFFF)
+            pix = vdp_high[x];
+        if (vdp_spr[x] & 0x80)
+            pix = (uint16_t)(vdp_spr[x] & 0x3F);
+        vdp_line[x] = pix;
+    }
 }
 
 static void composite_vdp_line(s18_t *m, int y, uint8_t mark)
@@ -382,11 +545,11 @@ static void draw_sprites(s18_t *m)
         if (w2 & 0x8000) break;
         int bottom = (int)(w0 >> 8);
         int top = (int)(w0 & 0xFF);
-        /* The board's X field is 9 bits.  Expanded widescreen needs one
-         * more bit for sprites past the original 320 columns; the game
-         * writes the raw screen X straight into w1, so bit 9 is a valid
-         * X bit here and must stay unsigned. */
-        int xpos = (int)(w1 & 0x7FF);
+        /* The board's X field is 9 bits.  In expanded widescreen mode the
+         * game writes raw signed 16-bit (screen_x + 185) straight into w1,
+         * which can exceed 511 on the right margin or go negative on wide
+         * sprites straddling the left margin. */
+        int xpos = (m->view_left > 0) ? (int)(int16_t)w1 : (int)(w1 & 0x1FF);
         int hide = (w2 & 0x4000) != 0;
         int flip = (w2 & 0x0100) != 0;
         int pitch = (int8_t)(w2 & 0xFF);

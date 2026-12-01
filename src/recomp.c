@@ -255,9 +255,10 @@ static uint32_t do_add(mw68k_t *s, uint32_t a, uint32_t b, int size, int with_x)
 {
     uint32_t m = mask_of(size);
     uint32_t x = (with_x && (s->sr & MW_SR_X)) ? 1 : 0;
-    uint32_t r = (a + b + x) & m;
+    uint64_t sum = (uint64_t)(a & m) + (uint64_t)(b & m) + (uint64_t)x;
+    uint32_t r = (uint32_t)sum & m;
     uint32_t sign = sign_of(size);
-    int carry = ((a & m) + (b & m) + x) > m;
+    int carry = sum > (uint64_t)m;
     int overflow = (~(a ^ b) & (a ^ r) & sign) != 0;
     s->sr = (uint16_t)((s->sr & ~(MW_SR_N | MW_SR_Z | MW_SR_V | MW_SR_C | MW_SR_X)) |
                        (r & sign ? MW_SR_N : 0) |
@@ -273,7 +274,7 @@ static uint32_t do_sub(mw68k_t *s, uint32_t a, uint32_t b, int size, int with_x,
     uint32_t x = (with_x && (s->sr & MW_SR_X)) ? 1 : 0;
     uint32_t r = (a - b - x) & m;
     uint32_t sign = sign_of(size);
-    int carry = ((b & m) + x) > (a & m);
+    int carry = ((uint64_t)(b & m) + (uint64_t)x) > (uint64_t)(a & m);
     int overflow = ((a ^ b) & (a ^ r) & sign) != 0;
     uint16_t bits = (uint16_t)((s->sr & ~(MW_SR_N | MW_SR_Z | MW_SR_V | MW_SR_C | (affect_x ? MW_SR_X : 0))) |
                                (r & sign ? MW_SR_N : 0) |
@@ -325,7 +326,7 @@ void mw_imm_to_ccr(mw68k_t *s, int op, uint32_t imm, int to_sr)
         else s->sr ^= v;
     } else {
         uint16_t v = (uint16_t)(imm & 0x1F);
-        if (op == 0) s->sr &= (uint16_t)~v;
+        if (op == 0) s->sr &= (uint16_t)(0xFF00u | v);
         else if (op == 1) s->sr |= v;
         else s->sr ^= v;
     }
@@ -582,14 +583,14 @@ static void addx_subx(s18_t *m, mw68k_t *s, int size, const mw_ea_t *src,
     uint32_t a = r.value & mask;
     uint32_t out, carry, overflow;
     if (subtract) {
-        uint32_t wide = a - b - x;
-        out = wide & mask;
-        carry = (b + x) > a;
+        uint64_t wide = (uint64_t)a - (uint64_t)b - (uint64_t)x;
+        out = (uint32_t)wide & mask;
+        carry = ((uint64_t)b + (uint64_t)x) > (uint64_t)a;
         overflow = ((a ^ b) & (a ^ out) & sign) != 0;
     } else {
-        uint32_t wide = a + b + x;
-        out = wide & mask;
-        carry = wide > mask;
+        uint64_t wide = (uint64_t)a + (uint64_t)b + (uint64_t)x;
+        out = (uint32_t)wide & mask;
+        carry = wide > (uint64_t)mask;
         overflow = (~(a ^ b) & (a ^ out) & sign) != 0;
     }
     s->sr = (uint16_t)((s->sr & ~(MW_SR_N | MW_SR_V | MW_SR_C | MW_SR_X)) |
@@ -660,6 +661,18 @@ void mw_swap(mw68k_t *s, int dreg)
 
 void mw_bitop(s18_t *m, mw68k_t *s, int op, int size, const mw_ea_t *dst, uint32_t bit, int bit_is_reg)
 {
+    (void)bit_is_reg;
+    if (m && m->cull_margin > 0 && size == 1 && bit == 3 &&
+        dst->mode == MW_EA_IND && dst->reg == 6) {
+        uint32_t pc = s->pc & 0x00FFFFFFu;
+        if (op == 1 && m->wide_margin_sprite &&
+            (pc == 0x002788u || pc == 0x003626u || pc == 0x01B6E0u)) {
+            m->wide_margin_sprite = 0;
+            op = 2; /* bclr #$3, (A6): preserve original 4:3 on-screen flag */
+        } else if (op == 2 && (pc == 0x00367Cu || pc == 0x01B6E6u)) {
+            m->wide_margin_sprite = 0;
+        }
+    }
     uint32_t b = bit & (size == 4 ? 0x1F : 7);
     mw_rmw_t r;
     mw_rmw_begin(m, s, dst, size, &r);
@@ -670,7 +683,10 @@ void mw_bitop(s18_t *m, mw68k_t *s, int op, int size, const mw_ea_t *dst, uint32
     if (op == 1) v |= mask;        /* BSET  */
     else if (op == 2) v &= ~mask;  /* BCLR  */
     else if (op == 3) v ^= mask;   /* BCHG  */
-    else return;                   /* BTST  */
+    else {                         /* BTST  */
+        ea_post(m, s, dst, size);
+        return;
+    }
     mw_rmw_end(m, s, dst, &r, v);
 }
 
@@ -690,42 +706,54 @@ void mw_shift(s18_t *m, mw68k_t *s, int op, int size, const mw_ea_t *dst, uint32
     count &= 0x3F;
     /* Musashi charges two cycles per shift step (68000). */
     s->cycles += (int64_t)count << 1;
-    if (op >= 4) count %= bits;
 
     if (count) {
         uint32_t x = (s->sr & MW_SR_X) ? 1 : 0;
+        int v_flag = 0;
         switch (op) {
-        case 0: /* ASL */
+        case 0: { /* ASL */
+            uint32_t last_c = 0;
             for (uint32_t i = 0; i < count; i++) {
-                uint32_t c = (v & sign) != 0;
+                uint32_t old_s = v & sign;
+                last_c = old_s != 0;
                 v = (v << 1) & mask;
-                s->sr = (uint16_t)((s->sr & ~(MW_SR_C | MW_SR_X)) | (c ? MW_SR_C | MW_SR_X : 0));
+                if ((v & sign) != old_s)
+                    v_flag = 1;
             }
+            s->sr = (uint16_t)((s->sr & ~(MW_SR_C | MW_SR_X)) | (last_c ? MW_SR_C | MW_SR_X : 0));
             break;
-        case 1: /* ASR */
+        }
+        case 1: { /* ASR */
+            uint32_t last_c = 0;
             for (uint32_t i = 0; i < count; i++) {
-                uint32_t c = v & 1;
+                last_c = v & 1;
                 v = (v >> 1) | (v & sign);
-                s->sr = (uint16_t)((s->sr & ~(MW_SR_C | MW_SR_X)) | (c ? MW_SR_C | MW_SR_X : 0));
             }
+            s->sr = (uint16_t)((s->sr & ~(MW_SR_C | MW_SR_X)) | (last_c ? MW_SR_C | MW_SR_X : 0));
             break;
-        case 2: /* LSL */
+        }
+        case 2: { /* LSL */
+            uint32_t last_c = 0;
             for (uint32_t i = 0; i < count; i++) {
-                uint32_t c = (v & sign) != 0;
+                last_c = (v & sign) != 0;
                 v = (v << 1) & mask;
-                s->sr = (uint16_t)((s->sr & ~(MW_SR_C | MW_SR_X)) | (c ? MW_SR_C | MW_SR_X : 0));
             }
+            s->sr = (uint16_t)((s->sr & ~(MW_SR_C | MW_SR_X)) | (last_c ? MW_SR_C | MW_SR_X : 0));
             break;
-        case 3: /* LSR */
+        }
+        case 3: { /* LSR */
+            uint32_t last_c = 0;
             for (uint32_t i = 0; i < count; i++) {
-                uint32_t c = v & 1;
+                last_c = v & 1;
                 v >>= 1;
-                s->sr = (uint16_t)((s->sr & ~(MW_SR_C | MW_SR_X)) | (c ? MW_SR_C | MW_SR_X : 0));
             }
+            s->sr = (uint16_t)((s->sr & ~(MW_SR_C | MW_SR_X)) | (last_c ? MW_SR_C | MW_SR_X : 0));
             break;
+        }
         case 4: { /* ROL */
+            uint32_t rot = ((count - 1) % bits) + 1;
             uint32_t c = 0;
-            for (uint32_t i = 0; i < count; i++) {
+            for (uint32_t i = 0; i < rot; i++) {
                 c = (v & sign) != 0;
                 v = ((v << 1) & mask) | c;
             }
@@ -733,24 +761,28 @@ void mw_shift(s18_t *m, mw68k_t *s, int op, int size, const mw_ea_t *dst, uint32
             break;
         }
         case 5: { /* ROR */
+            uint32_t rot = ((count - 1) % bits) + 1;
             uint32_t c = 0;
-            for (uint32_t i = 0; i < count; i++) {
+            for (uint32_t i = 0; i < rot; i++) {
                 c = v & 1;
                 v = (v >> 1) | (c ? sign : 0);
             }
             s->sr = (uint16_t)((s->sr & ~MW_SR_C) | (c ? MW_SR_C : 0));
             break;
         }
-        case 6: /* ROXL */
-            for (uint32_t i = 0; i < count; i++) {
+        case 6: { /* ROXL */
+            uint32_t rot = count % (bits + 1);
+            for (uint32_t i = 0; i < rot; i++) {
                 uint32_t c = (v & sign) != 0;
                 v = ((v << 1) & mask) | x;
                 x = c;
             }
             s->sr = (uint16_t)((s->sr & ~(MW_SR_C | MW_SR_X)) | (x ? MW_SR_C | MW_SR_X : 0));
             break;
-        case 7: /* ROXR */
-            for (uint32_t i = 0; i < count; i++) {
+        }
+        case 7: { /* ROXR */
+            uint32_t rot = count % (bits + 1);
+            for (uint32_t i = 0; i < rot; i++) {
                 uint32_t c = v & 1;
                 v = (v >> 1) | (x ? sign : 0);
                 x = c;
@@ -758,17 +790,16 @@ void mw_shift(s18_t *m, mw68k_t *s, int op, int size, const mw_ea_t *dst, uint32
             s->sr = (uint16_t)((s->sr & ~(MW_SR_C | MW_SR_X)) | (x ? MW_SR_C | MW_SR_X : 0));
             break;
         }
-        s->sr = (uint16_t)((s->sr & ~(MW_SR_N | MW_SR_Z)) |
-                           (v & sign ? MW_SR_N : 0) | (v == 0 ? MW_SR_Z : 0));
-        if (op == 0 || op == 1) {
-            /* overflow for ASL/ASR is defined on the last step; cleared for
-             * the common cases is close enough and matches typical data. */
-            if (op == 1) s->sr &= (uint16_t)~MW_SR_V;
-        } else if (op == 2 || op == 3) {
-            s->sr &= (uint16_t)~MW_SR_V;
         }
+        s->sr = (uint16_t)((s->sr & ~(MW_SR_N | MW_SR_Z | MW_SR_V)) |
+                           (v & sign ? MW_SR_N : 0) |
+                           (v == 0 ? MW_SR_Z : 0) |
+                           (v_flag ? MW_SR_V : 0));
     } else {
-        s->sr &= (uint16_t)~MW_SR_C;
+        s->sr = (uint16_t)((s->sr & ~(MW_SR_N | MW_SR_Z | MW_SR_V | MW_SR_C)) |
+                           (v & sign ? MW_SR_N : 0) |
+                           (v == 0 ? MW_SR_Z : 0) |
+                           ((op == 6 || op == 7) && (s->sr & MW_SR_X) ? MW_SR_C : 0));
     }
     mw_rmw_end(m, s, dst, &r, v);
 }
@@ -813,7 +844,7 @@ void mw_divu(s18_t *m, mw68k_t *s, int size, const mw_ea_t *src, int dreg)
     uint32_t q = dividend / divisor;
     uint32_t r = dividend % divisor;
     if (q > 0xFFFF) {
-        s->sr = (uint16_t)(s->sr | MW_SR_V);
+        s->sr = (uint16_t)((s->sr & ~MW_SR_C) | MW_SR_V);
         return;
     }
     s->d[dreg] = ((r & 0xFFFF) << 16) | (q & 0xFFFF);
@@ -828,10 +859,14 @@ void mw_divs(s18_t *m, mw68k_t *s, int size, const mw_ea_t *src, int dreg)
         s->sr = (uint16_t)(s->sr | MW_SR_V);
         return;
     }
+    if (dividend == INT32_MIN && divisor == -1) {
+        s->sr = (uint16_t)((s->sr & ~MW_SR_C) | MW_SR_V);
+        return;
+    }
     int32_t q = dividend / divisor;
     int32_t r = dividend % divisor;
     if (q < -32768 || q > 32767) {
-        s->sr = (uint16_t)(s->sr | MW_SR_V);
+        s->sr = (uint16_t)((s->sr & ~MW_SR_C) | MW_SR_V);
         return;
     }
     s->d[dreg] = ((uint32_t)(r & 0xFFFF) << 16) | ((uint32_t)q & 0xFFFF);
@@ -993,9 +1028,10 @@ void mw_abcd(s18_t *m, mw68k_t *s, const mw_ea_t *src, const mw_ea_t *dst)
     int carry = hi > 9;
     if (carry) r = (uint8_t)(r + 0x60);
     mw_rmw_end(m, s, dst, &dr, r);
-    s->sr = (uint16_t)((s->sr & ~(MW_SR_C | MW_SR_X | MW_SR_Z)) |
-                       (carry ? MW_SR_C | MW_SR_X : 0) |
-                       (r == 0 ? MW_SR_Z : (s->sr & MW_SR_Z)));
+    s->sr = (uint16_t)((s->sr & ~(MW_SR_C | MW_SR_X)) |
+                       (carry ? MW_SR_C | MW_SR_X : 0));
+    if (r != 0)
+        s->sr &= (uint16_t)~MW_SR_Z;
     /* N/V are undefined for ABCD; approximate with the result sign. */
     s->sr = (uint16_t)((s->sr & ~MW_SR_N) | ((r & 0x80) ? MW_SR_N : 0));
 }
@@ -1014,9 +1050,10 @@ void mw_sbcd(s18_t *m, mw68k_t *s, const mw_ea_t *src, const mw_ea_t *dst)
     if (hi < 0) { hi += 10; borrow = 1; }
     uint8_t r = (uint8_t)((hi << 4) | lo);
     mw_rmw_end(m, s, dst, &dr, r);
-    s->sr = (uint16_t)((s->sr & ~(MW_SR_C | MW_SR_X | MW_SR_Z)) |
-                       (borrow ? MW_SR_C | MW_SR_X : 0) |
-                       (r == 0 ? MW_SR_Z : (s->sr & MW_SR_Z)));
+    s->sr = (uint16_t)((s->sr & ~(MW_SR_C | MW_SR_X)) |
+                       (borrow ? MW_SR_C | MW_SR_X : 0));
+    if (r != 0)
+        s->sr &= (uint16_t)~MW_SR_Z;
     s->sr = (uint16_t)((s->sr & ~MW_SR_N) | ((r & 0x80) ? MW_SR_N : 0));
 }
 
@@ -1032,27 +1069,28 @@ void mw_cmpm(s18_t *m, mw68k_t *s, int size, int src_reg, int dst_reg)
 int mw_bcc(mw68k_t *s, int cc, uint32_t target, uint32_t fallthrough, int cycles, int byte_disp)
 {
     if (g_bcc_machine && g_bcc_machine->cull_margin > 0) {
-        uint32_t site = s->pc & 0x00FFFFFFu;
+        uint32_t site = 0;
         /* Basic blocks execute several instructions without updating pc,
-         * so identify the patched branches by their targets too. */
+         * so identify the patched sprite-culling branches by their exact
+         * (cc, target, fallthrough) signature. */
         if (cc == 4 && target == 13948u && fallthrough == 10030u) site = 0x00272Au;
         else if (cc == 4 && target == 13948u && fallthrough == 13768u) site = 0x0035C4u;
         else if (cc == 5 && target == 13948u && fallthrough == 10040u) site = 0x002734u;
         else if (cc == 5 && target == 13948u && fallthrough == 13778u) site = 0x0035CEu;
-        else if (cc == 11 && target == 107962u && fallthrough == 107938u) site = 0x01A5A0u;
-        else if (cc == 2 && target == 107962u && fallthrough == 107950u) site = 0x01A5ACu;
         else if (cc == 12 && target == 112358u && fallthrough == 112188u) site = 0x01B638u;
         else if (cc == 11 && target == 112358u && fallthrough == 112196u) site = 0x01B640u;
-        int over = s18_wide_branch_override(g_bcc_machine, site,
-                                            (int32_t)s->d[0], (int32_t)s->d[1],
-                                            (int32_t)s->d[2], (int32_t)s->d[4]);
-        if (over >= 0) {
-            if (over) {
-                s->pc = target;
-                return cycles;
+        if (site) {
+            int over = s18_wide_branch_override(g_bcc_machine, site,
+                                                (int32_t)s->d[0], (int32_t)s->d[1],
+                                                (int32_t)s->d[2], (int32_t)s->d[4]);
+            if (over >= 0) {
+                if (over) {
+                    s->pc = target;
+                    return cycles;
+                }
+                s->pc = fallthrough;
+                return byte_disp ? cycles - 2 : cycles + 2;
             }
-            s->pc = fallthrough;
-            return byte_disp ? cycles - 2 : cycles + 2;
         }
     }
     if (mw_cond(s, cc)) {
