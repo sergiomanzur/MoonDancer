@@ -1,6 +1,6 @@
 # Moon Dancer
 
-**v0.9.1b** — a from-scratch, native Windows/Linux/macOS/Android runtime for
+**v0.9.2b** — a from-scratch, native Windows/Linux/macOS/Android runtime for
 **Michael Jackson's Moonwalker** (Sega System 18, 1990), built from the user's
 own `mwalk.zip` ROM set. It is not a MAME front end: the board's 68000, memory
 mapper, video hardware, I/O chip and sound board are implemented in portable
@@ -13,7 +13,7 @@ mwalk.exe  ->  System 18 machine model
                |- 315-5195 memory mapper
                |- 315-5296 I/O chip
                |- System 16B tilemaps + text layer + 16B sprites
-               |- 315-5313 VDP (register/DMA/VRAM model; renderer WIP)
+               |- 315-5313 VDP (planes, sprites, priority, CRAM DAC, DMA)
                |- Z80 sound CPU + 2 x YM3438 (ymfm)
                `- 8751 protection/sound MCU (real 8051 program)
 ```
@@ -33,6 +33,36 @@ mwalk.exe  ->  System 18 machine model
    your `mwalk.zip`, press **START GAME**.
 4. In game: `5` inserts a coin, `1` starts; full layout under
    [Controls](#controls).
+
+## What's new in 0.9.2b
+
+Progression and rendering bug-fix release for **Windows, Android, and Linux** —
+fixes invisible kids and the Round 1 / Round 2 progression softlocks:
+
+- **Fixed: trapped kids, purple energy cages, and "HELP!" bubbles were
+  invisible.** Unrescued kids and their force-field/speech-bubble overlays are
+  315-5313 (Genesis) VDP sprites (`0xF800` SAT). Implemented the full 315-5313
+  VDP sprite renderer and 6-layer priority compositor, fixed swapped CRAM
+  Red/Blue channels with MAME's exact 3-bit Genesis DAC LUT (18/18 RGB palette
+  match), and fixed VDP plane VFLIP/HSCROLL and VRAM odd-write/copy/fill
+  handling. Because kid-locked areas hold the camera until every kid is
+  rescued, this also resolves getting stuck ~2 minutes into Round 1.
+- **Fixed: Round 2 softlock and enemies spawning out of nowhere.** Widescreen
+  culling previously patched enemy AI's playable-screen check (`0x01A594`),
+  leaving enemies stuck in combat outside the 320-wide arena where Michael
+  could not reach them while the anti-stall timer spawned extra gangsters.
+  Removed the AI override and preserved the original 4:3 on-screen flag
+  (`bit 3 of (A6)`) for widescreen margin sprites on both the translated and
+  Musashi paths — keeping seamless widescreen margins without altering game
+  logic. Fixed signed left-margin X decoding for both System 16B and VDP
+  sprites.
+- **68000 recompiler accuracy fixes:** Fixed 32-bit carry/borrow overflow in
+  `ADD.L`/`ADDI.L`/`ADDQ.L`/`ADDX.L`/`SUBX.L`, inverted `ANDI #imm, CCR` mask,
+  `ABCD`/`SBCD` Z-flag preservation, shift/rotate edge cases (`ASL` `V`-flag,
+  `ROL`/`ROR` full-width rotations, `ROXL`/`ROXR` modulo `bits + 1`,
+  `count == 0` flags), `BTST (An)+` post-increment, `DIVS` `INT32_MIN / -1`
+  overflow guard, and stopped-state CPU cycle accounting. Verified with
+  1,000,000-step instruction and block lockstep self-tests against Musashi.
 
 ## What's new in 0.9.1b
 
@@ -259,11 +289,10 @@ Not finished yet:
   complete with zero interpreter fallbacks, zero illegal opcodes and zero
   watchdog resets. The invalid-PC and palette-fade watchdogs remain as
   zero-cost safety nets.
-- The VDP enable gate (315-5296 CNT2) and the plane renderer are wired and
-  verified in the tested scenes. The title/intro scenes keep the VDP planes
-  blank; gameplay fills VDP VRAM and renders matching backgrounds. The VDP
-  sprite attribute table is all zero in the tested gameplay frame, so the
-  sprite path is not exercised; the window plane is not visibly different.
+- The 315-5313 VDP enable gate (315-5296 CNT2), plane/window renderer, and
+  sprite renderer (`0xF800` SAT, 6-layer priority, 3-bit Genesis DAC LUT) are
+  implemented and verified against MAME (including trapped kids, swirling
+  energy cages, and `"HELP!"` speech bubbles).
 - The ROM sweep covers direct control flow in the code image; a function
   reached only through an unobserved computed jump/call can still fall back
   to Musashi. `src/generated_game.c` is derived from your ROM and is
@@ -661,7 +690,7 @@ src/
   m68k_glue.c       Musashi ABI: separate instruction/data buses, FD1094 hooks
   recomp.c/.h       native 68000 state, EA/flag helpers, block dispatcher
   generated_game.c  ROM-derived translated blocks (generated, not shipped)
-  video.c/.h        System 16B tilemaps, text, sprites, VDP plane compositor
+  video.c/.h        System 16B tilemaps, text, sprites, VDP plane & sprite compositor
   mcu.c/.h          8751 MCU, mapper bus, vblank/sound interrupt wiring
   sound.cpp/.h      Z80 + 2 x YM3438, RF5C68, ymfm timers, audio ring buffer
   rom_loader.c/.h   extracted-ROM loader
